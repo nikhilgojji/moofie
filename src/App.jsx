@@ -1,4 +1,5 @@
-import { startCanvasAutoRefresh } from "./utils/canvasSync";
+import { resetCanvasSync, startCanvasAutoRefresh } from "./utils/canvasSync";
+import { observeAuthSession } from "./utils/authSession";
 import { numericScore } from "../supabase/functions/_shared/gradeData.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { readNavigation, useHistoryState, useNavigationScroll, writeNavigation } from "./utils/navigation";
@@ -21,14 +22,15 @@ import {
   calculateCourseGrade,
   calculateGroupGrade,
   courseAssignmentCounts,
+  courseGradeDisplay,
   formatCourseUpdatedAt,
   formatDueDate,
   formatPercent,
   formatPoints,
   getAssignmentList,
-  gradeLetterForPercent,
   gradeTone,
   groupPointTotals,
+  mergeWhatIfValues,
 } from "./utils/gradebook";
 
 // Canvas wraps the useful course name in term and section metadata, such as
@@ -208,7 +210,7 @@ function AuthScreen() {
 }
 
 // Connection screen: collects the Canvas instance URL and a temporary token.
-function ConnectScreen({ onConnect, onSignOut, onDeleteAccount }) {
+function ConnectScreen({ onConnect, onSignOut, onDeleteAccount, replacing = false, onCancel }) {
   const [canvasUrl, setCanvasUrl] = useState(
     "https://catcourses.ucmerced.edu",
   );
@@ -240,11 +242,12 @@ function ConnectScreen({ onConnect, onSignOut, onDeleteAccount }) {
       <section className="access-layout">
         <div className="access-copy">
           <h1>
-            Connect to <span>CatCourses</span>
+            {replacing ? "Update your " : "Connect to "}<span>CatCourses</span>{replacing ? " token" : ""}
           </h1>
           <p>
-            Use the same Moofie account to access your connected gradebook
-            on multiple devices.
+            {replacing
+              ? "Canvas rejected the saved credential. Your existing connection stays stored until an active CatCourses token is validated successfully."
+              : "Use the same Moofie account to access your connected gradebook on multiple devices."}
           </p>
         </div>
 
@@ -280,8 +283,9 @@ function ConnectScreen({ onConnect, onSignOut, onDeleteAccount }) {
           {error && <div className="error">{error}</div>}
 
           <button className="submit-button" disabled={loading}>
-            {loading ? "Connecting" : "Open gradebook"}
+            {loading ? (replacing ? "Checking Canvas" : "Connecting") : replacing ? "Validate and update token" : "Open gradebook"}
           </button>
+          {replacing && <button className="text-button" type="button" onClick={onCancel} disabled={loading}>Cancel token update</button>}
 
           <details>
             <summary>How do I create a token?</summary>
@@ -1044,7 +1048,7 @@ export function CourseDetails({
       Object.fromEntries(
         course.groups
           .flatMap((group) => group.assignments)
-          .map((assignment) => [assignment.id, assignment.graded === false ? "" : numericScore(assignment.earned) ?? ""]),
+          .map((assignment) => [assignment.id, assignment.excused || assignment.graded === false ? "" : numericScore(assignment.earned) ?? ""]),
       ),
     [course],
   );
@@ -1058,11 +1062,19 @@ export function CourseDetails({
     title: "",
     points: "",
   });
+  const previousBaseline = useRef({ courseId: course.id, values: initialValues });
   useEffect(() => {
-    setValues(initialValues);
-    setManualAssignments({});
-    setAddingGroupId(null);
-  }, [initialValues]);
+    const previous = previousBaseline.current;
+    previousBaseline.current = { courseId: course.id, values: initialValues };
+    if (previous.courseId !== course.id) {
+      setValues(initialValues);
+      setManualAssignments({});
+      setAddingGroupId(null);
+    } else {
+      const excusedIds = course.groups.flatMap(group => group.assignments).filter(assignment => assignment.excused).map(assignment => assignment.id);
+      setValues(current => mergeWhatIfValues(previous.values, initialValues, current, excusedIds));
+    }
+  }, [initialValues, course.id]);
 
   const groups = useMemo(
     () =>
@@ -1104,6 +1116,9 @@ export function CourseDetails({
       String(values[assignmentId] ?? "") !== String(initialValue ?? ""),
   );
   const hasWhatIfChanges = hasManualAssignments || hasEditedScores;
+  const displayedGrade = courseGradeDisplay(course, projected, hasWhatIfChanges);
+  const baselineCalculatedGrade = useMemo(() => calculateCourseGrade(course, initialValues), [course, initialValues]);
+  const hasGradeDifference = Object.hasOwn(course, 'grade') && numericScore(course.grade) !== baselineCalculatedGrade;
 
   function startAdding(groupId) {
     setAddingGroupId(groupId);
@@ -1200,16 +1215,16 @@ export function CourseDetails({
 
           <div className="large-grade">
             <strong>
-              {projected === null
+              {displayedGrade.percent === null
                 ? "—"
                 : (
                     <>
-                      <span>{gradeLetterForPercent(projected)}</span>
-                      <span>{formatPercent(projected)}</span>
+                      {displayedGrade.letter && <span>{displayedGrade.letter}</span>}
+                      <span>{formatPercent(displayedGrade.percent)}</span>
                     </>
                   )}
             </strong>
-            <span className="projected-label">Projected grade</span>
+            <span className="projected-label">{displayedGrade.label}</span>
           </div>
         </header>
 
@@ -1252,7 +1267,7 @@ export function CourseDetails({
                   <span>
                     {grade.percent === null
                       ? "—"
-                      : `${gradeLetterForPercent(grade.percent)}  ${formatPercent(grade.percent)}`}
+                      : formatPercent(grade.percent)}
                   </span>
                   <span>
                     {formatPoints(totals.earned)} /{" "}
@@ -1265,16 +1280,18 @@ export function CourseDetails({
               <div className="grade-overview-row overall">
                 <strong>Overall</strong>
                 <span>
-                  {projected === null
+                  {displayedGrade.percent === null
                     ? "—"
-                    : `${gradeLetterForPercent(projected)}  ${formatPercent(projected)}`}
+                    : `${displayedGrade.letter ? `${displayedGrade.letter}  ` : ""}${formatPercent(displayedGrade.percent)}`}
                 </span>
                 <span>
+                  {hasGradeDifference && "Calculated: "}
                   {formatPoints(coursePointTotals.earned)} /{" "}
                   {formatPoints(coursePointTotals.possible)} pts
                 </span>
               </div>
             </div>
+            {hasGradeDifference && <p className="grade-source-note">Canvas reports the current grade. Its grade differs from the available assignment calculation, so what-if grades are estimates.</p>}
           </section>
 
           <h3 className="assignment-groups-title">Assignment groups</h3>
@@ -1339,6 +1356,7 @@ export function CourseDetails({
                           )}
 
                           <span className="assignment-details">
+                            {assignment.excused && <span className="status-pill">Excused</span>}
                             <span>
                               {assignment.manual
                                 ? "What-if assignment"
@@ -1372,10 +1390,10 @@ export function CourseDetails({
                             type="number"
                             aria-label={`Score for ${assignment.title}`}
                             aria-describedby={droppedIds.has(assignment.id) ? `drop-${group.id}-${assignment.id}` : undefined}
-                            min="0"
-                            max={assignment.points}
+                            step="any"
+                            disabled={assignment.excused}
                             value={values[assignment.id]}
-                            placeholder="—"
+                            placeholder={assignment.excused ? "EX" : "—"}
                             onChange={(event) =>
                               setValues((current) => ({
                                 ...current,
@@ -1411,7 +1429,7 @@ export function CourseDetails({
                   <span className="group-grade">
                     {groupGrade.percent === null
                       ? "—"
-                      : `${gradeLetterForPercent(groupGrade.percent)} ${formatPercent(groupGrade.percent)}`}
+                      : formatPercent(groupGrade.percent)}
                   </span>
                   <span className="group-points">
                     {formatPoints(totals.earned)} /{" "}
@@ -1596,6 +1614,8 @@ function GradebookApp() {
   const [data, setData] = useState(null);
   const [restoring, setRestoring] = useState(false);
   const [dashboardError, setDashboardError] = useState("");
+  const [credentialRejected, setCredentialRejected] = useState(false);
+  const [updatingToken, setUpdatingToken] = useState(false);
   const [selectedCourseId, setSelectedCourseId] = useHistoryState("moofieCourse", null);
   const [, setActiveView] = useHistoryState("moofieView", "grades");
   useNavigationScroll();
@@ -1607,6 +1627,8 @@ function GradebookApp() {
     distance: 0,
   });
   const refreshRequestRef = useRef(null);
+  const [accountRevision, setAccountRevision] = useState(0);
+  const accountRevisionRef = useRef(0);
   const refreshFeedbackActiveRef = useRef(false);
   const refreshFeedbackTimeoutRef = useRef(null);
   const pullStartRef = useRef(null);
@@ -1629,6 +1651,7 @@ function GradebookApp() {
   const refreshDashboard = useCallback(async (showFeedback = false) => {
     const userId = session?.user?.id;
     if (!userId) return false;
+    const revision = accountRevisionRef.current;
 
     if (showFeedback) {
       window.clearTimeout(refreshFeedbackTimeoutRef.current);
@@ -1640,24 +1663,29 @@ function GradebookApp() {
       const operation = (async () => {
         try {
           const dashboard = await loadCanvasDashboard();
+          if (revision !== accountRevisionRef.current) return false;
           const nextData = sanitizeDashboard(
             dashboard?.connected === false ? null : dashboard,
           );
           setData(nextData);
           setDashboardError("");
+          setCredentialRejected(false);
           writeDashboardCache(userId, nextData);
           return true;
         } catch (error) {
+          if (revision !== accountRevisionRef.current) return false;
           setDashboardError(error.message || "Canvas could not be reached. Moofie will retry automatically.");
+          setCredentialRejected(error.code === "CANVAS_CREDENTIAL_REJECTED");
           return false;
         } finally {
-          refreshRequestRef.current = null;
+          if (revision === accountRevisionRef.current) refreshRequestRef.current = null;
         }
       })();
       refreshRequestRef.current = operation;
     }
 
     const success = await refreshRequestRef.current;
+    if (revision !== accountRevisionRef.current) return false;
     pullDistanceRef.current = 0;
 
     if (showFeedback) {
@@ -1672,15 +1700,15 @@ function GradebookApp() {
     }
 
     return success;
-  }, [session?.user?.id]);
+  }, [session?.user?.id, accountRevision]);
 
   useEffect(() => {
     if (!session?.user?.id) return;
-    const stop = startCanvasAutoRefresh(() => refreshDashboard());
+    const stop = credentialRejected ? () => {} : startCanvasAutoRefresh(() => refreshDashboard());
     const manual = () => refreshDashboard(true);
     window.addEventListener("moofie:refresh", manual);
     return () => { stop(); window.removeEventListener("moofie:refresh", manual); };
-  }, [session?.user?.id, refreshDashboard]);
+  }, [session?.user?.id, refreshDashboard, credentialRejected]);
 
   useEffect(
     () => () => window.clearTimeout(refreshFeedbackTimeoutRef.current),
@@ -1757,49 +1785,35 @@ function GradebookApp() {
       return;
     }
 
-    supabase.auth
-      .getSession()
-      .then(({ data: authData }) => {
-        const nextSession = authData.session;
-        const cache = nextSession
-          ? readDashboardCache(nextSession.user.id)
-          : { found: false, data: null };
-
+    return observeAuthSession(supabase.auth,
+      (nextSession, accountChanged, previousUserId) => {
         setSession(nextSession);
-        setData(cache.data);
-        setRestoring(Boolean(nextSession && !cache.found));
-      })
-      .finally(() => setAuthReady(true));
-
-    const { data: listener } = supabase.auth.onAuthStateChange(
-      (_event, nextSession) => {
-        setSession(nextSession);
-
-        if (nextSession) {
-          const cache = readDashboardCache(nextSession.user.id);
-          if (cache.found) {
-            setData(cache.data);
-            setRestoring(false);
-          } else {
-            setRestoring(true);
+        if (accountChanged) {
+          resetCanvasSync();
+          accountRevisionRef.current++;
+          setAccountRevision(accountRevisionRef.current);
+          refreshRequestRef.current = null;
+          setDashboardError("");
+          setCredentialRejected(false);
+          setUpdatingToken(false);
+          const cache = nextSession ? readDashboardCache(nextSession.user.id) : { found: false, data: null };
+          setData(cache.data);
+          setRestoring(Boolean(nextSession && !cache.found));
+          if (!nextSession || previousUserId !== undefined) {
+            setSelectedCourseId(null);
+            setActiveView("grades");
           }
-        } else {
-          clearDashboardCache();
-          setData(null);
-          setSelectedCourseId(null);
-          setActiveView("grades");
-          setRestoring(false);
+          if (!nextSession) clearDashboardCache();
         }
 
         setAuthReady(true);
       },
     );
-
-    return () => listener.subscription.unsubscribe();
   }, []);
 
   useEffect(() => {
     if (!session) return;
+    let cancelled = false;
 
     const cache = readDashboardCache(session.user.id);
     if (cache.found) setData(cache.data);
@@ -1807,16 +1821,11 @@ function GradebookApp() {
 
     refreshDashboard()
       .then((success) => {
-        if (!success && !cache.found) setData(null);
+        if (!cancelled && !success && !cache.found) setData(null);
       })
-      .finally(() => setRestoring(false));
+      .finally(() => { if (!cancelled) setRestoring(false); });
+    return () => { cancelled = true; };
   }, [refreshDashboard, session?.user?.id]);
-
-  useEffect(() => {
-    if (session?.user?.id && data) {
-      writeDashboardCache(session.user.id, data);
-    }
-  }, [data, session?.user?.id]);
 
   function disconnect() {
     setActionError("");
@@ -1881,15 +1890,24 @@ function GradebookApp() {
 
   if (!authReady || (restoring && !data)) return <AppLoading />;
   if (!session) return <AuthScreen />;
-  if (!data && dashboardError) return <main className="grade-load-error" role="alert"><h1>Canvas could not load yet</h1><p>{dashboardError}</p><p>Your connection has not been removed. Moofie will retry automatically.</p><button type="button" onClick={() => refreshDashboard()}>Check Canvas now</button></main>;
+  if (credentialRejected && !updatingToken) return <main className="grade-load-error" role="alert"><h1>Canvas access needs attention</h1><p>{dashboardError}</p><p>Your saved connection has not been removed. Automatic checks are paused until Canvas access is restored.</p><button type="button" onClick={() => setUpdatingToken(true)}>Update Canvas token</button><button type="button" onClick={() => refreshDashboard()}>Check Canvas now</button></main>;
+  if (!data && dashboardError && !updatingToken) return <main className="grade-load-error" role="alert"><h1>Canvas could not load yet</h1><p>{dashboardError}</p><p>Your connection has not been removed. Moofie will retry automatically.</p><button type="button" onClick={() => refreshDashboard()}>Check Canvas now</button></main>;
 
-  if (!data) {
+  if (!data || updatingToken) {
     return withAccountDialog(
       <ConnectScreen
+        key={session.user.id}
         onConnect={(dashboard) => {
+          if (accountRevision !== accountRevisionRef.current) return;
           setData(sanitizeDashboard(dashboard));
+          writeDashboardCache(session.user.id, dashboard);
+          setDashboardError("");
+          setCredentialRejected(false);
+          setUpdatingToken(false);
           setActiveView("grades");
         }}
+        replacing={updatingToken}
+        onCancel={() => setUpdatingToken(false)}
         onSignOut={signOut}
         onDeleteAccount={deleteAccount}
       />,

@@ -3,6 +3,7 @@
 // and returns only the course data the frontend needs.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { isExcludedCourse, numericScore, submissionScore } from "../_shared/gradeData.js";
+import { CanvasUpstreamError, canvasFailure, diagnosticRef } from "../_shared/canvasDiagnostics.js";
 
 // Restrict browser requests to the configured local and production sites.
 const allowedOrigins = (Deno.env.get("ALLOWED_ORIGINS") || "http://localhost:5173")
@@ -32,6 +33,7 @@ function corsHeaders(request: Request) {
       origin && allowedOrigins.includes(origin) ? origin : allowedOrigins[0],
     "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
     "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Access-Control-Expose-Headers": "X-Request-Id",
     "Vary": "Origin",
   };
 }
@@ -108,7 +110,7 @@ function nextPageUrl(linkHeader: string | null) {
   return part?.match(/<([^>]+)>/)?.[1] ?? null;
 }
 
-async function canvasRequest(canvasUrl: string, pathOrUrl: string, token: string) {
+async function canvasRequest(canvasUrl: string, pathOrUrl: string, token: string, diagnostic: Record<string, unknown> = {}) {
   const requestUrl = pathOrUrl.startsWith("http")
     ? pathOrUrl
     : `${canvasUrl}${pathOrUrl}`;
@@ -119,30 +121,49 @@ async function canvasRequest(canvasUrl: string, pathOrUrl: string, token: string
 
   let response: Response;
   for (let attempt = 0; ; attempt++) {
-    response = await fetch(parsed, {
-      headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
-      signal: AbortSignal.timeout(20_000),
-    });
+    try {
+      response = await fetch(parsed, {
+        headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch {
+      // Network exceptions may contain URLs or request internals. Do not retain them.
+      const failure = new CanvasUpstreamError(parsed);
+      console.warn("Canvas upstream request failed", { ...diagnostic, ...canvasFailure(failure).log, attempt: attempt + 1 });
+      throw failure;
+    }
+    if (!response.ok) {
+      console.warn("Canvas upstream request failed", {
+        ...diagnostic, ...canvasFailure(new CanvasUpstreamError(parsed, response)).log, attempt: attempt + 1,
+      });
+    }
     if (attempt >= 1 || ![429, 500, 502, 503, 504].includes(response.status)) break;
-    await response.body?.cancel();
+    await response.body?.cancel().catch(() => {});
     await new Promise(resolve => setTimeout(resolve, 400 + Math.random() * 500));
   }
   if (!response.ok) {
-    if (response.status === 401) throw new Error("Canvas rejected this token.");
-    throw new Error(`Canvas request failed (${response.status}).`);
+    await response.body?.cancel().catch(() => {});
+    throw new CanvasUpstreamError(parsed, response);
   }
-  return {
-    data: await response.json(),
-    next: nextPageUrl(response.headers.get("Link")),
-  };
+  let data;
+  try {
+    data = await response.json();
+  } catch {
+    // A redirect may land on a login page with HTTP 200 and an HTML body.
+    // Preserve that actual status rather than claiming the credential is bad.
+    const failure = new CanvasUpstreamError(parsed, response, { invalidResponse: true });
+    console.warn("Canvas upstream request failed", { ...diagnostic, ...canvasFailure(failure).log });
+    throw failure;
+  }
+  return { data, next: nextPageUrl(response.headers.get("Link")) };
 }
 
-async function canvasList(canvasUrl: string, path: string, token: string) {
+async function canvasList(canvasUrl: string, path: string, token: string, diagnostic: Record<string, unknown> = {}) {
   const items = [];
   let next: string | null = path;
   let pages = 0;
   while (next && pages < 50) {
-    const page = await canvasRequest(canvasUrl, next, token);
+    const page = await canvasRequest(canvasUrl, next, token, diagnostic);
     items.push(...page.data);
     next = page.next;
     pages += 1;
@@ -174,18 +195,6 @@ function gradeLetter(score: number | null) {
   if (score >= 67) return "D+";
   if (score >= 65) return "D";
   return "F";
-}
-
-function errorMessage(error: unknown) {
-  if (error instanceof Error && error.message) return error.message;
-  if (error && typeof error === "object") {
-    const details = error as Record<string, unknown>;
-    const parts = [details.message, details.details, details.hint, details.code]
-      .filter((value) => typeof value === "string" && value.trim())
-      .map(String);
-    if (parts.length) return parts.join(" — ");
-  }
-  return "Unexpected server error.";
 }
 
 function mapAssignment(
@@ -269,13 +278,14 @@ function mapAssignment(
 }
 
 // Combine Canvas courses, groups, assignments, and submissions for the client.
-async function dashboard(canvasUrl: string, token: string) {
+async function dashboard(canvasUrl: string, token: string, diagnostic: Record<string, unknown> = {}) {
   const [profile, rawCourses] = await Promise.all([
-    canvasRequest(canvasUrl, "/api/v1/users/self/profile", token),
+    canvasRequest(canvasUrl, "/api/v1/users/self/profile", token, diagnostic),
     canvasList(
       canvasUrl,
       "/api/v1/courses?enrollment_state=active&include[]=total_scores&include[]=teachers&per_page=100",
       token,
+      diagnostic,
     ),
   ]);
   const usable = rawCourses.filter(
@@ -296,6 +306,7 @@ async function dashboard(canvasUrl: string, token: string) {
           "?include[]=assignments&include[]=submission" +
           "&exclude_assignment_submission_types[]=wiki_page&per_page=100",
         token,
+        diagnostic,
       );
       const groups = rawGroups.map((group: any) => ({
         id: group.id,
@@ -364,9 +375,11 @@ async function dashboard(canvasUrl: string, token: string) {
 
 // Authenticate every request before handling a Canvas or account action.
 Deno.serve(async (request) => {
-  const headers = corsHeaders(request);
+  const requestId = crypto.randomUUID();
+  const headers = { ...corsHeaders(request), "X-Request-Id": requestId };
   const respond = (body: unknown, status = 200) => json(body, status, headers);
   let stage = "starting request";
+  const diagnostic: Record<string, unknown> = { requestId };
 
   if (!originAllowed(request)) {
     return respond({ error: "Origin not allowed." }, 403);
@@ -386,6 +399,7 @@ Deno.serve(async (request) => {
     const body = await request.json();
 
     let user = null;
+    stage = "authenticating Supabase user";
     const authorization = request.headers.get("Authorization");
     if (authorization) {
       const authClient = createClient(supabaseUrl, anonKey, {
@@ -395,10 +409,17 @@ Deno.serve(async (request) => {
       if (!authError) user = data.user;
     }
 
-    if (!user) return respond({ error: "Sign in required." }, 401);
+    if (!user) {
+      console.info("Canvas authentication", { requestId, code: "SUPABASE_AUTH_REQUIRED" });
+      return respond({ error: "Sign in required.", code: "SUPABASE_AUTH_REQUIRED", retryable: false, requestId }, 401);
+    }
 
-    const rateLimit = rateLimits[body.action];
+    const rateLimit = typeof body.action === "string" && Object.hasOwn(rateLimits, body.action)
+      ? rateLimits[body.action] : null;
     if (!rateLimit) return respond({ error: "Unknown action." }, 400);
+    diagnostic.action = body.action;
+    stage = "creating diagnostic identifiers";
+    diagnostic.userRef = await diagnosticRef(requiredEnv("TOKEN_ENCRYPTION_KEY"), "user", [user.id]);
 
     stage = "checking rate limit";
     const { data: requestAllowed, error: rateLimitError } = await admin.rpc(
@@ -419,13 +440,14 @@ Deno.serve(async (request) => {
     }
 
     if (body.action === "connect") {
+      stage = "validating new Canvas connection";
       const canvasUrl = normalizeCanvasUrl(body.canvasUrl || "");
       const token = String(body.token || "").trim();
       if (!token) return respond({ error: "Enter a Canvas access token." }, 400);
       if (token.length > 4096) {
         return respond({ error: "Canvas token is too long." }, 400);
       }
-      const data = await dashboard(canvasUrl, token);
+      const data = await dashboard(canvasUrl, token, diagnostic);
       const encrypted = await encryptToken(token);
       const { error } = await admin.from("canvas_connections").upsert({
         user_id: user.id,
@@ -508,30 +530,33 @@ Deno.serve(async (request) => {
     }
 
     if (body.action === "dashboard") {
+      stage = "reading saved Canvas connection";
       const { data: connection, error } = await admin
         .from("canvas_connections")
-        .select("canvas_url, encrypted_token, token_iv")
+        .select("canvas_url, encrypted_token, token_iv, created_at, updated_at")
         .eq("user_id", user.id)
         .maybeSingle();
       if (error) throw error;
+      diagnostic.connectionFound = Boolean(connection);
+      if (connection) {
+        const secret = requiredEnv("TOKEN_ENCRYPTION_KEY");
+        diagnostic.connectionRef = await diagnosticRef(secret, "connection", [user.id, connection.created_at]);
+        diagnostic.connectionRevision = await diagnosticRef(secret, "connection-revision", [user.id, connection.updated_at]);
+      }
+      console.info("Canvas connection resolved", { ...diagnostic });
       if (!connection) return respond({ connected: false });
+      stage = "decrypting saved Canvas connection";
       const token = await decryptToken(
         connection.encrypted_token,
         connection.token_iv,
       );
-      return respond(await dashboard(connection.canvas_url, token));
+      stage = "loading Canvas dashboard";
+      return respond(await dashboard(connection.canvas_url, token, diagnostic));
     }
     return respond({ error: "Unknown action." }, 400);
   } catch (error) {
-    const cause = errorMessage(error);
-    const message = cause === "Unexpected server error."
-      ? `Request failed while ${stage}.`
-      : cause;
-    console.error("Canvas function failed", {
-      stage,
-      message,
-      error: error && typeof error === "object" ? { ...error } : error,
-    });
-    return respond({ error: message }, 500);
+    const failure = canvasFailure(error);
+    console.error("Canvas function failed", { ...diagnostic, stage, ...failure.log });
+    return respond({ ...failure.body, requestId }, failure.status);
   }
 });

@@ -1,10 +1,6 @@
 import { supabase } from "./supabase";
 import { recoverCanvasRead, resetCanvasSync } from "./utils/canvasSync";
 
-supabase?.auth.onAuthStateChange(event => {
-  if (event === "SIGNED_OUT" || event === "SIGNED_IN") resetCanvasSync();
-});
-
 const REQUEST_TIMEOUT_MS = 45_000;
 
 // Prevent a suspended browser tab or stalled network request from leaving the
@@ -41,14 +37,19 @@ async function invokeCanvasFunction(action, payload = {}) {
 
   if (error) {
     let message = error.message;
+    let details;
     try {
-      const details = await error.context?.json();
+      details = await error.context?.json();
       message = details?.error || message;
     } catch {
       // A non-JSON response has no extra detail, so retain the SDK message.
     }
     const failure = new Error(message || "Moofie could not reach the server.");
     failure.status = error.context?.status;
+    failure.code = details?.code;
+    failure.upstreamStatus = details?.upstreamStatus;
+    failure.retryable = details?.retryable;
+    failure.requestId = details?.requestId;
     throw failure;
   }
 

@@ -16,6 +16,7 @@ export function updateCanvasSync(key, value) {
 }
 export const READ_ACTIONS = new Set(["dashboard"]);
 export function retryableCanvasError(error) {
+  if (typeof error?.retryable === "boolean") return error.retryable;
   const message = String(error?.message || "");
   if (/(401|403|404)|token|sign in|locked|permission|not available/i.test(message)) return false;
   return [408, 429, 500, 502, 503, 504].includes(error?.status) || /network|fetch|timeout|timed? out|too long|failed to send|\b(408|429|500|502|503|504)\b|comparison/i.test(message);
